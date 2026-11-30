@@ -61,9 +61,10 @@ remote branch it's for the local branch of that name, created to track it if nee
 a branch that already has a worktree (`enter` moves there).
 
 A branch can be checked out in only one worktree, so `w` on the branch checked out here moves it:
-gim detaches HEAD here (`git checkout --detach`, keeping the files) and checks the branch out in the
-new worktree. It refuses while there are uncommitted changes, which would stay behind, or a merge /
-rebase is in progress.
+this worktree switches to the default branch (what `origin/HEAD` points to, else `main` or `master`;
+created to track the remote one if there's no local branch) and the branch is checked out in the new
+worktree. It refuses on the default branch itself, while there are uncommitted changes (they'd stay
+behind) or a merge / rebase is in progress, and when the default branch is in another worktree.
 
 gim can't change your shell's directory itself; to `cd` into the worktree when gim quits, use a
 shell function like:

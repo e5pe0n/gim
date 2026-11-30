@@ -219,9 +219,29 @@ impl Repo {
         self.run(&["checkout", name, "--"]).map(|_| ())
     }
 
-    /// `git checkout --detach`: detach HEAD at the current commit, leaving the files as they are.
-    pub fn detach(&self) -> Result<(), String> {
-        self.run(&["checkout", "--detach"]).map(|_| ())
+    /// The default branch: the one a remote's `HEAD` points to (`origin` first), with that
+    /// remote, else a local `main` or `master`.
+    pub fn default_branch(&self) -> Result<Option<(String, Option<String>)>, String> {
+        let mut remotes: Vec<String> = self.run(&["remote"])?.lines().map(String::from).collect();
+        remotes.sort_by_key(|r| r != "origin");
+        for remote in remotes {
+            // Fails when the remote has no HEAD (e.g. never fetched with one).
+            let head = format!("refs/remotes/{remote}/HEAD");
+            let Ok(out) = self.run(&["rev-parse", "--abbrev-ref", &head]) else {
+                continue;
+            };
+            if let Some(name) = out.trim().strip_prefix(&format!("{remote}/")) {
+                return Ok(Some((name.to_string(), Some(remote))));
+            }
+        }
+        for name in ["main", "master"] {
+            let (exists, _) =
+                self.test(&["show-ref", "--verify", "-q", &format!("refs/heads/{name}")])?;
+            if exists {
+                return Ok(Some((name.to_string(), None)));
+            }
+        }
+        Ok(None)
     }
 
     /// Run git for a yes / no answer: exit 0 is true, 1 is false, anything else an error.

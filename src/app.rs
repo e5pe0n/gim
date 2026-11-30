@@ -544,7 +544,8 @@ impl App {
 
     /// Create a worktree for the branch on the cursor at the configured path and move there. On a
     /// remote branch it's for the local branch of that name, created to track it if needed. The
-    /// branch checked out here moves to the new worktree, leaving this one detached.
+    /// branch checked out here moves to the new worktree, and this one switches to the default
+    /// branch.
     fn worktree(&mut self) {
         let Some((name, local, target)) = self.cursor_target() else {
             return;
@@ -564,17 +565,24 @@ impl App {
             self.set_status(error, true);
             return;
         }
-        if current && let Err(e) = self.free_current_branch(&local) {
-            self.set_status(e, true);
-            return;
-        }
+        let switched_to = if current {
+            match self.free_current_branch(&local) {
+                Ok(default) => Some(default),
+                Err(e) => {
+                    self.set_status(e, true);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let (mut result, mut done) = match target {
             Some(target) => self.add_worktree(&target, None),
             None => self.add_worktree(&name, Some(&local)),
         };
-        if current {
+        if let Some(default) = switched_to {
             match &result {
-                Ok(()) => done.push_str("; the worktree it was in is now detached"),
+                Ok(()) => done.push_str(&format!("; the worktree it was in is now on {default}")),
                 // Put the branch back where it was.
                 Err(_) => result = result.map_err(|e| self.restore_branch(&local, e)),
             }
@@ -582,9 +590,10 @@ impl App {
         self.finish_checkout(result, done);
     }
 
-    /// Detach HEAD here so `branch`, checked out here, can move to a new worktree. Refused while
-    /// that would leave work behind: uncommitted changes, or a merge / rebase in progress.
-    fn free_current_branch(&mut self, branch: &str) -> Result<(), String> {
+    /// Check out the default branch here so `branch`, checked out here, can move to a new
+    /// worktree, and return its name. Refused while that would leave work behind (uncommitted
+    /// changes, a merge / rebase in progress) or when `branch` is the default branch.
+    fn free_current_branch(&mut self, branch: &str) -> Result<String, String> {
         let refuse = |why: &str| format!("can't move {branch} to a new worktree: {why}");
         if self.operation.is_some() {
             return Err(refuse("a merge / rebase is in progress here"));
@@ -594,7 +603,34 @@ impl App {
                 "commit or stash the changes here first (they'd stay behind)",
             ));
         }
-        self.repo.detach()
+        let Some((default, remote)) = self.repo.default_branch()? else {
+            return Err(refuse(
+                "no default branch (origin/HEAD, main or master) to switch this worktree to",
+            ));
+        };
+        if default == branch {
+            return Err(refuse(
+                "it's the default branch, which stays here; check out another branch first",
+            ));
+        }
+        let local = self
+            .all_branches
+            .iter()
+            .find(|b| b.remote.is_none() && b.name == default);
+        match (local, remote) {
+            (Some(b), _) if b.worktree.is_some() => Err(refuse(&format!(
+                "the default branch {default} is checked out in worktree {}",
+                b.worktree.as_deref().unwrap_or_default()
+            ))),
+            (Some(_), _) => self.repo.checkout(&default).map(|_| default),
+            (None, Some(remote)) => self
+                .repo
+                .checkout_track(&default, &format!("{remote}/{default}"))
+                .map(|_| default),
+            (None, None) => Err(refuse(&format!(
+                "the default branch {default} doesn't exist"
+            ))),
+        }
     }
 
     /// Check `branch` out here again after moving it to a new worktree failed with `error`.
@@ -1225,9 +1261,23 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .text
-                .ends_with("is now detached")
+                .ends_with("is now on main")
         );
-        assert_eq!(head(d.path()), "HEAD");
+        assert_eq!(head(d.path()), "main");
+        // Not for the default branch itself.
+        git(d.path(), &["checkout", "-q", "main"]);
+        app.move_to(d.path().to_string_lossy().into_owned())
+            .unwrap();
+        cursor_to(&mut app, "main");
+        press(&mut app, &["w"]);
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("it's the default branch")
+        );
+        assert_eq!(head(d.path()), "main");
         // A failed move puts the branch back: the worktree path is taken.
         let (d, mut app) = setup(&["b"]);
         let wt = worktrees_in_tempdir(&mut app);
@@ -1238,6 +1288,24 @@ mod tests {
         press(&mut app, &["w"]);
         assert!(is_error(&app), "{:?}", app.status);
         assert_eq!((head(d.path()), app.cwd.as_ref()), ("b".into(), None));
+    }
+
+    #[test]
+    fn worktree_moves_current_branch_to_remote_default() {
+        // The default branch comes from origin/HEAD and is created locally if needed.
+        let (_u, d, mut app) = setup_clone(&["feat"]);
+        let wt = worktrees_in_tempdir(&mut app);
+        git(d.path(), &["checkout", "-q", "feat"]);
+        git(d.path(), &["branch", "-q", "-D", "main"]);
+        press(&mut app, &["R"]);
+        cursor_to(&mut app, "feat");
+        press(&mut app, &["w"]);
+        assert_in_new_worktree(&app, &wt, "feat", "feat");
+        assert_eq!(head(d.path()), "main");
+        assert_eq!(
+            rev(d.path(), &["rev-parse", "--abbrev-ref", "main@{upstream}"]),
+            "origin/main"
+        );
     }
 
     #[test]
