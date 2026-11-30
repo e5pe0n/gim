@@ -1,6 +1,6 @@
 //! Application state and key handling.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::ListState;
@@ -528,8 +528,8 @@ impl App {
         let (result, done) = if let Some(target) = target {
             if let Some(path) = self.worktrees_of(std::slice::from_ref(&target)).pop() {
                 // A branch checked out in another worktree is used there: move to that worktree.
-                self.move_to(path.clone());
-                (Ok(()), format!("moved to worktree {path} ({target})"))
+                let done = format!("moved to worktree {path} ({target})");
+                (self.move_to(path), done)
             } else {
                 (self.repo.checkout(&target), format!("switched to {target}"))
             }
@@ -586,10 +586,24 @@ impl App {
         }
     }
 
-    /// Work in the worktree at `path` from now on.
-    fn move_to(&mut self, path: String) {
-        self.repo = Repo::new(&path);
-        self.cwd = Some(path);
+    /// Work in the worktree at `path` from now on. If it's gone or unusable, stay where we are.
+    fn move_to(&mut self, path: String) -> Result<(), String> {
+        if !Path::new(&path).is_dir() {
+            // Deleted without `git worktree remove`: git still lists it until pruned.
+            return Err(format!(
+                "worktree {path} is missing (`git worktree prune` forgets it)"
+            ));
+        }
+        let repo = std::mem::replace(&mut self.repo, Repo::new(&path));
+        let cwd = self.cwd.replace(path);
+        if let Err(e) = self.reload() {
+            self.repo = repo;
+            self.cwd = cwd;
+            // Best effort: the list was loaded from here before.
+            let _ = self.reload();
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Create a worktree at the configured path for the branch `start`, or for a new branch `new`
@@ -601,10 +615,10 @@ impl App {
             Err(e) => return (Err(e), String::new()),
         };
         let path = path.to_string_lossy().into_owned();
-        let result = self.repo.add_worktree(&path, start, new, new.is_some());
-        if result.is_ok() {
-            self.move_to(path.clone());
-        }
+        let result = self
+            .repo
+            .add_worktree(&path, start, new, new.is_some())
+            .and_then(|_| self.move_to(path.clone()));
         let done = match new {
             Some(_) => format!("created worktree {path} ({branch} tracking {start})"),
             None => format!("created worktree {path} ({branch})"),
@@ -1031,6 +1045,60 @@ mod tests {
         // Neither worktree's checkout changed.
         assert_eq!(rev(d.path(), &["branch", "--show-current"]), "main");
         assert_eq!(rev(&pa, &["branch", "--show-current"]), "a");
+    }
+
+    #[test]
+    fn checkout_refuses_missing_worktree() {
+        let (d, mut app) = setup(&["a"]);
+        let wt = tempfile::tempdir().unwrap();
+        let pa = wt.path().join("a");
+        git(
+            d.path(),
+            &["worktree", "add", "-q", pa.to_str().unwrap(), "a"],
+        );
+        // Deleted without `git worktree remove`, so git still lists it.
+        std::fs::remove_dir_all(&pa).unwrap();
+        press(&mut app, &["R"]);
+        cursor_to(&mut app, "a");
+        assert!(app.branches[app.cursor].worktree.is_some());
+        press(&mut app, &["enter"]);
+        assert!(is_error(&app));
+        assert!(app.status.as_ref().unwrap().text.contains("missing"));
+        assert_eq!((app.cwd.as_ref(), app.quit), (None, false));
+        // Still working in the original worktree.
+        press(&mut app, &["R"]);
+        assert!(!is_error(&app), "{:?}", app.status);
+        assert!(app.branches.iter().any(|b| b.current && b.name == "main"));
+    }
+
+    #[test]
+    fn bare_repo_head_is_not_a_worktree() {
+        let (src, _) = setup(&["feat"]);
+        let root = tempfile::tempdir().unwrap();
+        let (bare, wt) = (root.path().join("repo.git"), root.path().join("feat"));
+        git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                src.path().to_str().unwrap(),
+                "repo.git",
+            ],
+        );
+        git(
+            &bare,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "feat"],
+        );
+        let mut app = App::new(Repo::new(&wt), Config::default()).unwrap();
+        app.cfg.quit_on_checkout = false;
+        cursor_to(&mut app, "main");
+        assert_eq!(app.branches[app.cursor].worktree, None);
+        // Checked out here, like `git checkout main` would, rather than moving into the bare repo.
+        press(&mut app, &["enter"]);
+        assert!(!is_error(&app), "{:?}", app.status);
+        assert_eq!(app.cwd, None);
+        assert_eq!(head(&wt), "main");
     }
 
     /// Create worktrees under a new temp dir, staying open after checkouts.

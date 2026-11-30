@@ -93,6 +93,7 @@ impl Repo {
             Vec::new()
         };
         let out = self.run(&args)?;
+        let bare = self.bare_worktrees()?;
         Ok(out
             .lines()
             .filter_map(|line| {
@@ -123,8 +124,10 @@ impl Repo {
                     hash: next(),
                     subject: next(),
                     remote,
-                    // `current` means checked out in this worktree.
-                    worktree: (!current && !worktree.is_empty()).then_some(worktree),
+                    // `current` means checked out in this worktree. A bare repository's HEAD
+                    // doesn't keep its branch from being checked out elsewhere.
+                    worktree: (!current && !worktree.is_empty() && !bare.contains(&worktree))
+                        .then_some(worktree),
                 })
             })
             .collect())
@@ -165,6 +168,17 @@ impl Repo {
         }
         args.extend(["--", path, start]);
         self.run(&args).map(|_| ())
+    }
+
+    /// Paths of bare worktrees (a bare main repository), from `git worktree list --porcelain`.
+    fn bare_worktrees(&self) -> Result<Vec<String>, String> {
+        let out = self.run(&["worktree", "list", "--porcelain"])?;
+        Ok(out
+            .split("\n\n")
+            .filter(|entry| entry.lines().any(|l| l == "bare"))
+            .filter_map(|entry| entry.lines().next()?.strip_prefix("worktree "))
+            .map(String::from)
+            .collect())
     }
 
     /// Absolute path of the main worktree (the one holding the git dir).
