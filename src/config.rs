@@ -147,6 +147,8 @@ pub struct KeyMap {
     pub rename: Keys,
     pub checkout: Keys,
     pub checkout_new: Keys,
+    /// Create a worktree for the cursor branch and move to it.
+    pub worktree: Keys,
     pub yank: Keys,
     pub merge: Keys,
     pub rebase: Keys,
@@ -174,6 +176,7 @@ impl Default for KeyMap {
             rename: Keys::of(&["r"]),
             checkout: Keys::of(&["enter"]),
             checkout_new: Keys::of(&["b"]),
+            worktree: Keys::of(&["w"]),
             yank: Keys::of(&["y"]),
             merge: Keys::of(&["p"]),
             rebase: Keys::of(&["P"]),
@@ -205,13 +208,10 @@ pub struct Config {
     pub keys: KeyMap,
 }
 
-/// Checking out branches in worktrees of their own.
+/// Worktrees created with the `worktree` key.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorktreeConfig {
-    /// Check out (`checkout` / `checkout_new`) a branch in its own worktree, creating it if
-    /// needed, and move there, instead of switching the current worktree.
-    pub enabled: bool,
     /// Where a branch's worktree is created. `{data_home}` is `$XDG_DATA_HOME`, or
     /// `~/.local/share` when unset; `{repo}` is the main worktree's directory name,
     /// `{repo_path}` its path relative to the home directory (or its absolute path without the
@@ -223,7 +223,6 @@ pub struct WorktreeConfig {
 impl Default for WorktreeConfig {
     fn default() -> Self {
         WorktreeConfig {
-            enabled: false,
             path: "{data_home}/gim/worktrees/{repo_path}/{branch}".into(),
         }
     }
@@ -361,8 +360,7 @@ up = ["e", "up"]
 
     #[test]
     fn worktree_path() {
-        let cfg = parse("[worktree]\nenabled = true").unwrap();
-        assert!(cfg.worktree.enabled);
+        let cfg = parse("").unwrap();
         let home = Some(Path::new("/home/me"));
         let wt = |main: &str, branch: &str, data_home: Option<&str>| {
             cfg.worktree
@@ -383,7 +381,6 @@ up = ["e", "up"]
         );
         let main = Path::new("/src/gim");
         let cfg = parse("[worktree]\npath = \"/wt/{repo}-{branch}\"").unwrap();
-        assert!(!cfg.worktree.enabled);
         assert_eq!(cfg.worktree.path_for(main, "a"), Path::new("/wt/gim-a"));
         let cfg = parse("[worktree]\npath = \".worktrees/{branch}\"").unwrap();
         assert_eq!(

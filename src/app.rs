@@ -280,6 +280,8 @@ impl App {
             self.start_input(Mode::Create);
         } else if k.checkout.matches(&ev) {
             self.checkout();
+        } else if k.worktree.matches(&ev) {
+            self.worktree();
         } else if k.yank.matches(&ev) {
             self.yank();
         } else if k.merge.matches(&ev) {
@@ -504,43 +506,75 @@ impl App {
         self.mode = mode;
     }
 
+    /// The branch on the cursor's name, its local name, and the local branch it checks out if one
+    /// exists (itself, or for a remote branch the local branch of that name, like `git switch`).
+    fn cursor_target(&self) -> Option<(String, String, Option<String>)> {
+        let b = self.branches.get(self.cursor)?;
+        let (name, local) = (b.name.clone(), b.local_name().to_string());
+        let exists = b.remote.is_none()
+            || self
+                .all_branches
+                .iter()
+                .any(|b| b.remote.is_none() && b.name == local);
+        let target = exists.then(|| local.clone());
+        Some((name, local, target))
+    }
+
     fn checkout(&mut self) {
-        let Some(b) = self.branches.get(self.cursor) else {
+        let Some((name, local, target)) = self.cursor_target() else {
             return;
         };
         self.mode = Mode::Normal;
-        let (name, local) = (b.name.clone(), b.local_name().to_string());
-        // Like `git switch`, a remote branch checks out the local branch of that name if any.
-        let target = if b.remote.is_none() {
-            Some(&name)
-        } else {
-            self.all_branches
-                .iter()
-                .any(|b| b.remote.is_none() && b.name == local)
-                .then_some(&local)
-        };
         let (result, done) = if let Some(target) = target {
-            let current = self
-                .all_branches
-                .iter()
-                .any(|b| b.current && b.name == *target);
-            if let Some(path) = self.worktrees_of(std::slice::from_ref(target)).pop() {
+            if let Some(path) = self.worktrees_of(std::slice::from_ref(&target)).pop() {
                 // A branch checked out in another worktree is used there: move to that worktree.
                 self.move_to(path.clone());
                 (Ok(()), format!("moved to worktree {path} ({target})"))
-            } else if self.cfg.worktree.enabled && !current {
-                self.add_worktree(target, None, false)
             } else {
-                (self.repo.checkout(target), format!("switched to {target}"))
+                (self.repo.checkout(&target), format!("switched to {target}"))
             }
-        } else if self.cfg.worktree.enabled {
-            self.add_worktree(&name, Some(&local), true)
         } else {
             (
                 self.repo.checkout_track(&local, &name),
                 format!("switched to new branch {local} tracking {name}"),
             )
         };
+        self.finish_checkout(result, done);
+    }
+
+    /// Create a worktree for the branch on the cursor at the configured path and move there. On a
+    /// remote branch it's for the local branch of that name, created to track it if needed.
+    fn worktree(&mut self) {
+        let Some((name, local, target)) = self.cursor_target() else {
+            return;
+        };
+        self.mode = Mode::Normal;
+        let existing = self
+            .all_branches
+            .iter()
+            .find(|b| b.remote.is_none() && b.name == local);
+        if let Some(b) = existing {
+            let error = if b.current {
+                format!("{local} is checked out here")
+            } else if let Some(path) = &b.worktree {
+                format!("{local} is already checked out in worktree {path}")
+            } else {
+                String::new()
+            };
+            if !error.is_empty() {
+                self.set_status(error, true);
+                return;
+            }
+        }
+        let (result, done) = match target {
+            Some(target) => self.add_worktree(&target, None),
+            None => self.add_worktree(&name, Some(&local)),
+        };
+        self.finish_checkout(result, done);
+    }
+
+    /// Reload after a checkout (or move to a worktree) and report it.
+    fn finish_checkout(&mut self, result: Result<(), String>, done: String) {
         match result.and_then(|_| self.reload()) {
             Ok(()) => {
                 if let Some(i) = self.branches.iter().position(|b| b.current) {
@@ -558,28 +592,22 @@ impl App {
         self.cwd = Some(path);
     }
 
-    /// Create a worktree at the configured path for `new` (a new branch from `start`, tracking it
-    /// when `track`), or for the existing branch `start`, and move to it.
-    fn add_worktree(
-        &mut self,
-        start: &str,
-        new: Option<&str>,
-        track: bool,
-    ) -> (Result<(), String>, String) {
+    /// Create a worktree at the configured path for the branch `start`, or for a new branch `new`
+    /// tracking the remote branch `start`, and move to it.
+    fn add_worktree(&mut self, start: &str, new: Option<&str>) -> (Result<(), String>, String) {
         let branch = new.unwrap_or(start);
         let path = match self.repo.main_worktree() {
             Ok(main) => self.cfg.worktree.path_for(&main, branch),
             Err(e) => return (Err(e), String::new()),
         };
         let path = path.to_string_lossy().into_owned();
-        let result = self.repo.add_worktree(&path, start, new, track);
+        let result = self.repo.add_worktree(&path, start, new, new.is_some());
         if result.is_ok() {
             self.move_to(path.clone());
         }
-        let done = match (new, track) {
-            (Some(_), true) => format!("created worktree {path} ({branch} tracking {start})"),
-            (Some(_), false) => format!("created worktree {path} (new branch {branch})"),
-            (None, _) => format!("created worktree {path} ({branch})"),
+        let done = match new {
+            Some(_) => format!("created worktree {path} ({branch} tracking {start})"),
+            None => format!("created worktree {path} ({branch})"),
         };
         (result, done)
     }
@@ -658,8 +686,6 @@ impl App {
                         self.repo.rename_branch(&target, &new),
                         format!("renamed {target} -> {new}"),
                     )
-                } else if self.cfg.worktree.enabled {
-                    self.add_worktree(&target, Some(&new), false)
                 } else {
                     (
                         self.repo.checkout_new(&new, &target),
@@ -1007,10 +1033,9 @@ mod tests {
         assert_eq!(rev(&pa, &["branch", "--show-current"]), "a");
     }
 
-    /// Enable `worktree` with worktrees created under a new temp dir.
-    fn enable_worktrees(app: &mut App) -> TempDir {
+    /// Create worktrees under a new temp dir, staying open after checkouts.
+    fn worktrees_in_tempdir(app: &mut App) -> TempDir {
         let wt = tempfile::tempdir().unwrap();
-        app.cfg.worktree.enabled = true;
         app.cfg.worktree.path = format!("{}/{{branch}}", wt.path().display());
         app.cfg.quit_on_checkout = false;
         wt
@@ -1031,15 +1056,23 @@ mod tests {
     }
 
     #[test]
-    fn checkout_creates_worktree_when_enabled() {
+    fn worktree_creates_and_moves() {
         let (d, mut app) = setup(&["feat/a"]);
-        let wt = enable_worktrees(&mut app);
-        // The current branch stays where it is.
+        let wt = worktrees_in_tempdir(&mut app);
+        // Not for the branch checked out here.
         cursor_to(&mut app, "main");
-        press(&mut app, &["enter"]);
-        assert_eq!(app.cwd, None, "{:?}", app.status);
+        press(&mut app, &["w"]);
+        assert!(is_error(&app));
+        assert_eq!(app.cwd, None);
+        // Checking out never creates one.
         cursor_to(&mut app, "feat/a");
         press(&mut app, &["enter"]);
+        assert_eq!(app.cwd, None);
+        assert_eq!(head(d.path()), "feat/a");
+        git(d.path(), &["checkout", "-q", "main"]);
+        press(&mut app, &["R"]);
+        cursor_to(&mut app, "feat/a");
+        press(&mut app, &["w"]);
         assert_in_new_worktree(&app, &wt, "feat/a", "feat/a");
         assert!(
             app.status
@@ -1049,8 +1082,11 @@ mod tests {
                 .starts_with("created worktree ")
         );
         assert_eq!(head(d.path()), "main");
-        // Checking out main again moves back to the main worktree.
+        // Not for a branch that already has one.
         cursor_to(&mut app, "main");
+        press(&mut app, &["w"]);
+        assert!(is_error(&app));
+        // Checking out main moves back to the main worktree.
         press(&mut app, &["enter"]);
         let cwd = PathBuf::from(app.cwd.as_ref().unwrap());
         assert_eq!(
@@ -1060,20 +1096,11 @@ mod tests {
     }
 
     #[test]
-    fn checkout_new_creates_worktree_when_enabled() {
-        let (d, mut app) = setup(&[]);
-        let wt = enable_worktrees(&mut app);
-        press(&mut app, &["b", "x", "enter"]);
-        assert_in_new_worktree(&app, &wt, "x", "x");
-        assert_eq!(head(d.path()), "main");
-    }
-
-    #[test]
-    fn checkout_remote_creates_tracking_worktree_when_enabled() {
+    fn worktree_on_remote_branch_tracks_it() {
         let (_u, d, mut app) = setup_clone(&["feat"]);
-        let wt = enable_worktrees(&mut app);
+        let wt = worktrees_in_tempdir(&mut app);
         cursor_to(&mut app, "origin/feat");
-        press(&mut app, &["enter"]);
+        press(&mut app, &["w"]);
         assert_in_new_worktree(&app, &wt, "feat", "feat");
         let cwd = PathBuf::from(app.cwd.as_ref().unwrap());
         assert_eq!(
