@@ -554,10 +554,17 @@ impl App {
             .iter()
             .find(|b| b.remote.is_none() && b.name == local);
         if let Some(b) = existing {
+            // Git allows a branch in only one worktree at a time.
             let error = if b.current {
-                format!("{local} is checked out here")
+                format!(
+                    "can't create a worktree for {local}: it's checked out in this worktree \
+                     (a branch can be in only one worktree)"
+                )
             } else if let Some(path) = &b.worktree {
-                format!("{local} is already checked out in worktree {path}")
+                format!(
+                    "can't create a worktree for {local}: it's checked out in worktree {path} \
+                     (checkout moves there)"
+                )
             } else {
                 String::new()
             };
@@ -1131,6 +1138,13 @@ mod tests {
         cursor_to(&mut app, "main");
         press(&mut app, &["w"]);
         assert!(is_error(&app));
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .starts_with("can't create a worktree for main: it's checked out in this worktree")
+        );
         assert_eq!(app.cwd, None);
         // Checking out never creates one.
         cursor_to(&mut app, "feat/a");
@@ -1154,6 +1168,13 @@ mod tests {
         cursor_to(&mut app, "main");
         press(&mut app, &["w"]);
         assert!(is_error(&app));
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("checkout moves there")
+        );
         // Checking out main moves back to the main worktree.
         press(&mut app, &["enter"]);
         let cwd = PathBuf::from(app.cwd.as_ref().unwrap());
