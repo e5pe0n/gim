@@ -219,6 +219,11 @@ impl Repo {
         self.run(&["checkout", name, "--"]).map(|_| ())
     }
 
+    /// `git checkout --detach`: detach HEAD at the current commit, leaving the files as they are.
+    pub fn detach(&self) -> Result<(), String> {
+        self.run(&["checkout", "--detach"]).map(|_| ())
+    }
+
     /// Run git for a yes / no answer: exit 0 is true, 1 is false, anything else an error.
     fn test(&self, args: &[&str]) -> Result<(bool, String), String> {
         let out = Command::new("git")

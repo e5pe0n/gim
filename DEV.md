@@ -43,11 +43,14 @@ home directory, so `<repo_path>` is the repo's absolute path without the leading
    `$GIM_SANDBOX/repo`, with no new worktree.
 3. `w` on `origin/feat/remote`: a worktree `…/feat/remote` is created, and in it
    `git rev-parse --abbrev-ref @{upstream}` prints `origin/feat/remote`.
-4. `w` on the current branch, or on a `+` branch: refused with an error, nothing created.
-5. `enter` on a branch without a worktree: it's checked out in place, as before; no worktree is
+4. `w` on a `+` branch: refused with an error, nothing created.
+5. `w` on the current branch: with a modified tracked file, refused (`commit or stash …`). After
+   committing it, the branch moves to a new worktree, the shell follows, and in the old directory
+   `git status` says `HEAD detached`.
+6. `enter` on a branch without a worktree: it's checked out in place, as before; no worktree is
    created.
-6. `d` / `D` on a branch with a worktree: the worktree directory is removed with the branch.
-7. With `quit_on_checkout = false` in the config, `w` and `enter` on a `+` branch reload the list
+7. `d` / `D` on a branch with a worktree: the worktree directory is removed with the branch.
+8. With `quit_on_checkout = false` in the config, `w` and `enter` on a `+` branch reload the list
    in that worktree without quitting, and `q` then `cd`s there.
 
 `git worktree list` (in any of the worktrees) shows what exists at each step. Clean up with:

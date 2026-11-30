@@ -58,7 +58,12 @@ to that worktree instead: the list is reloaded there and every action runs there
 `w` creates a worktree for the branch on the cursor at the configured `[worktree] path`
 (`git worktree add`) and moves gim there (quitting, like a checkout, with `quit_on_checkout`). On a
 remote branch it's for the local branch of that name, created to track it if needed. It's refused for
-the branch checked out here and for one that already has a worktree (`enter` moves there).
+a branch that already has a worktree (`enter` moves there).
+
+A branch can be checked out in only one worktree, so `w` on the branch checked out here moves it:
+gim detaches HEAD here (`git checkout --detach`, keeping the files) and checks the branch out in the
+new worktree. It refuses while there are uncommitted changes, which would stay behind, or a merge /
+rebase is in progress.
 
 gim can't change your shell's directory itself; to `cd` into the worktree when gim quits, use a
 shell function like:

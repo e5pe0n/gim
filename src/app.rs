@@ -543,7 +543,8 @@ impl App {
     }
 
     /// Create a worktree for the branch on the cursor at the configured path and move there. On a
-    /// remote branch it's for the local branch of that name, created to track it if needed.
+    /// remote branch it's for the local branch of that name, created to track it if needed. The
+    /// branch checked out here moves to the new worktree, leaving this one detached.
     fn worktree(&mut self) {
         let Some((name, local, target)) = self.cursor_target() else {
             return;
@@ -553,31 +554,55 @@ impl App {
             .all_branches
             .iter()
             .find(|b| b.remote.is_none() && b.name == local);
-        if let Some(b) = existing {
-            // Git allows a branch in only one worktree at a time.
-            let error = if b.current {
-                format!(
-                    "can't create a worktree for {local}: it's checked out in this worktree \
-                     (a branch can be in only one worktree)"
-                )
-            } else if let Some(path) = &b.worktree {
-                format!(
-                    "can't create a worktree for {local}: it's checked out in worktree {path} \
-                     (checkout moves there)"
-                )
-            } else {
-                String::new()
-            };
-            if !error.is_empty() {
-                self.set_status(error, true);
-                return;
-            }
+        let current = existing.is_some_and(|b| b.current);
+        // Git allows a branch in only one worktree at a time.
+        if let Some(path) = existing.and_then(|b| b.worktree.as_ref()) {
+            let error = format!(
+                "can't create a worktree for {local}: it's checked out in worktree {path} \
+                 (checkout moves there)"
+            );
+            self.set_status(error, true);
+            return;
         }
-        let (result, done) = match target {
+        if current && let Err(e) = self.free_current_branch(&local) {
+            self.set_status(e, true);
+            return;
+        }
+        let (mut result, mut done) = match target {
             Some(target) => self.add_worktree(&target, None),
             None => self.add_worktree(&name, Some(&local)),
         };
+        if current {
+            match &result {
+                Ok(()) => done.push_str("; the worktree it was in is now detached"),
+                // Put the branch back where it was.
+                Err(_) => result = result.map_err(|e| self.restore_branch(&local, e)),
+            }
+        }
         self.finish_checkout(result, done);
+    }
+
+    /// Detach HEAD here so `branch`, checked out here, can move to a new worktree. Refused while
+    /// that would leave work behind: uncommitted changes, or a merge / rebase in progress.
+    fn free_current_branch(&mut self, branch: &str) -> Result<(), String> {
+        let refuse = |why: &str| format!("can't move {branch} to a new worktree: {why}");
+        if self.operation.is_some() {
+            return Err(refuse("a merge / rebase is in progress here"));
+        }
+        if self.repo.is_dirty()? {
+            return Err(refuse(
+                "commit or stash the changes here first (they'd stay behind)",
+            ));
+        }
+        self.repo.detach()
+    }
+
+    /// Check `branch` out here again after moving it to a new worktree failed with `error`.
+    fn restore_branch(&self, branch: &str, error: String) -> String {
+        match self.repo.checkout(branch) {
+            Ok(()) => error,
+            Err(e) => format!("{error}; then failed to check {branch} out again: {e}"),
+        }
     }
 
     /// Reload after a checkout (or move to a worktree) and report it.
@@ -1134,18 +1159,6 @@ mod tests {
     fn worktree_creates_and_moves() {
         let (d, mut app) = setup(&["feat/a"]);
         let wt = worktrees_in_tempdir(&mut app);
-        // Not for the branch checked out here.
-        cursor_to(&mut app, "main");
-        press(&mut app, &["w"]);
-        assert!(is_error(&app));
-        assert!(
-            app.status
-                .as_ref()
-                .unwrap()
-                .text
-                .starts_with("can't create a worktree for main: it's checked out in this worktree")
-        );
-        assert_eq!(app.cwd, None);
         // Checking out never creates one.
         cursor_to(&mut app, "feat/a");
         press(&mut app, &["enter"]);
@@ -1182,6 +1195,49 @@ mod tests {
             cwd.canonicalize().unwrap(),
             d.path().canonicalize().unwrap()
         );
+    }
+
+    #[test]
+    fn worktree_moves_current_branch() {
+        let (d, mut app) = setup(&["a"]);
+        let wt = worktrees_in_tempdir(&mut app);
+        git(d.path(), &["checkout", "-q", "a"]);
+        // Uncommitted changes would stay behind.
+        std::fs::write(d.path().join("f"), "x").unwrap();
+        git(d.path(), &["add", "f"]);
+        press(&mut app, &["R"]);
+        cursor_to(&mut app, "a");
+        press(&mut app, &["w"]);
+        assert!(is_error(&app));
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("commit or stash")
+        );
+        assert_eq!((head(d.path()), app.cwd.as_ref()), ("a".into(), None));
+        git(d.path(), &["commit", "-q", "-m", "f"]);
+        press(&mut app, &["w"]);
+        assert_in_new_worktree(&app, &wt, "a", "a");
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .ends_with("is now detached")
+        );
+        assert_eq!(head(d.path()), "HEAD");
+        // A failed move puts the branch back: the worktree path is taken.
+        let (d, mut app) = setup(&["b"]);
+        let wt = worktrees_in_tempdir(&mut app);
+        std::fs::create_dir_all(wt.path().join("b/taken")).unwrap();
+        git(d.path(), &["checkout", "-q", "b"]);
+        press(&mut app, &["R"]);
+        cursor_to(&mut app, "b");
+        press(&mut app, &["w"]);
+        assert!(is_error(&app), "{:?}", app.status);
+        assert_eq!((head(d.path()), app.cwd.as_ref()), ("b".into(), None));
     }
 
     #[test]
