@@ -1,6 +1,6 @@
 //! Application state and key handling.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::ListState;
@@ -97,6 +97,8 @@ pub struct App {
     pub quit: bool,
     /// Printed after the terminal is restored, when quitting after a checkout.
     pub exit_message: Option<String>,
+    /// Worktree moved to by checking out a branch checked out there, for `--cwd-file`.
+    pub cwd: Option<String>,
 }
 
 impl App {
@@ -124,6 +126,7 @@ impl App {
             list_state: ListState::default(),
             quit: false,
             exit_message: None,
+            cwd: None,
         };
         app.reload()?;
         if let Some(i) = app.branches.iter().position(|b| b.current) {
@@ -277,6 +280,8 @@ impl App {
             self.start_input(Mode::Create);
         } else if k.checkout.matches(&ev) {
             self.checkout();
+        } else if k.worktree.matches(&ev) {
+            self.worktree();
         } else if k.yank.matches(&ev) {
             self.yank();
         } else if k.merge.matches(&ev) {
@@ -501,27 +506,143 @@ impl App {
         self.mode = mode;
     }
 
+    /// The branch on the cursor's name, its local name, and the local branch it checks out if one
+    /// exists (itself, or for a remote branch the local branch of that name, like `git switch`).
+    fn cursor_target(&self) -> Option<(String, String, Option<String>)> {
+        let b = self.branches.get(self.cursor)?;
+        let (name, local) = (b.name.clone(), b.local_name().to_string());
+        let exists = b.remote.is_none()
+            || self
+                .all_branches
+                .iter()
+                .any(|b| b.remote.is_none() && b.name == local);
+        let target = exists.then(|| local.clone());
+        Some((name, local, target))
+    }
+
     fn checkout(&mut self) {
-        let Some(b) = self.branches.get(self.cursor) else {
+        let Some((name, local, target)) = self.cursor_target() else {
             return;
         };
         self.mode = Mode::Normal;
-        let (name, local) = (b.name.clone(), b.local_name().to_string());
-        let (result, done) = if b.remote.is_none() {
-            (self.repo.checkout(&name), format!("switched to {name}"))
-        } else if self
-            .all_branches
-            .iter()
-            .any(|b| b.remote.is_none() && b.name == local)
-        {
-            // Like `git switch`: a local branch of that name wins.
-            (self.repo.checkout(&local), format!("switched to {local}"))
+        let (result, done) = if let Some(target) = target {
+            if let Some(path) = self.worktrees_of(std::slice::from_ref(&target)).pop() {
+                // A branch checked out in another worktree is used there: move to that worktree.
+                let done = format!("moved to worktree {path} ({target})");
+                (self.move_to(path), done)
+            } else {
+                (self.repo.checkout(&target), format!("switched to {target}"))
+            }
         } else {
             (
                 self.repo.checkout_track(&local, &name),
                 format!("switched to new branch {local} tracking {name}"),
             )
         };
+        self.finish_checkout(result, done);
+    }
+
+    /// Create a worktree for the branch on the cursor at the configured path and move there. On a
+    /// remote branch it's for the local branch of that name, created to track it if needed. The
+    /// branch checked out here moves to the new worktree, and this one switches to the default
+    /// branch.
+    fn worktree(&mut self) {
+        let Some((name, local, target)) = self.cursor_target() else {
+            return;
+        };
+        self.mode = Mode::Normal;
+        let existing = self
+            .all_branches
+            .iter()
+            .find(|b| b.remote.is_none() && b.name == local);
+        let current = existing.is_some_and(|b| b.current);
+        // Git allows a branch in only one worktree at a time.
+        if let Some(path) = existing.and_then(|b| b.worktree.as_ref()) {
+            let error = format!(
+                "can't create a worktree for {local}: it's checked out in worktree {path} \
+                 (checkout moves there)"
+            );
+            self.set_status(error, true);
+            return;
+        }
+        let switched_to = if current {
+            match self.free_current_branch(&local) {
+                Ok(default) => Some(default),
+                Err(e) => {
+                    self.set_status(e, true);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let (mut result, mut done) = match target {
+            Some(target) => self.add_worktree(&target, None),
+            None => self.add_worktree(&name, Some(&local)),
+        };
+        if let Some(default) = switched_to {
+            match &result {
+                Ok(()) => done.push_str(&format!("; the worktree it was in is now on {default}")),
+                // Put the branch back where it was.
+                Err(_) => result = result.map_err(|e| self.restore_branch(&local, e)),
+            }
+        }
+        self.finish_checkout(result, done);
+    }
+
+    /// Check out the default branch here so `branch`, checked out here, can move to a new
+    /// worktree, and return its name. Refused while that would leave work behind (uncommitted
+    /// changes, a merge / rebase in progress) or when `branch` is the default branch.
+    fn free_current_branch(&mut self, branch: &str) -> Result<String, String> {
+        let refuse = |why: &str| format!("can't move {branch} to a new worktree: {why}");
+        if self.operation.is_some() {
+            return Err(refuse("a merge / rebase is in progress here"));
+        }
+        if self.repo.is_dirty()? {
+            return Err(refuse(
+                "commit or stash the changes here first (they'd stay behind)",
+            ));
+        }
+        let Some((default, remote)) = self.repo.default_branch()? else {
+            return Err(refuse(
+                "no default branch (origin/HEAD, main or master) to switch this worktree to",
+            ));
+        };
+        if default == branch {
+            return Err(refuse(
+                "it's the default branch, which stays here; check out another branch first",
+            ));
+        }
+        let local = self
+            .all_branches
+            .iter()
+            .find(|b| b.remote.is_none() && b.name == default);
+        match (local, remote) {
+            (Some(b), _) if b.worktree.is_some() => Err(refuse(&format!(
+                "the default branch {default} is checked out in worktree {}",
+                b.worktree.as_deref().unwrap_or_default()
+            ))),
+            (Some(_), _) => self.repo.checkout(&default).map(|_| default),
+            (None, Some(remote)) => self
+                .repo
+                .checkout_track(&default, &format!("{remote}/{default}"))
+                .map(|_| default),
+            (None, None) => Err(refuse(&format!(
+                "the default branch {default} doesn't exist"
+            ))),
+        }
+    }
+
+    /// Check `branch` out here again after moving it to a new worktree failed with `error`.
+    fn restore_branch(&self, branch: &str, error: String) -> String {
+        match self.repo.checkout(branch) {
+            Ok(()) => error,
+            Err(e) => format!("{error}; then failed to check {branch} out again: {e}"),
+        }
+    }
+
+    /// Reload after a checkout (or move to a worktree) and report it.
+    fn finish_checkout(&mut self, result: Result<(), String>, done: String) {
         match result.and_then(|_| self.reload()) {
             Ok(()) => {
                 if let Some(i) = self.branches.iter().position(|b| b.current) {
@@ -531,6 +652,46 @@ impl App {
             }
             Err(e) => self.set_status(e, true),
         }
+    }
+
+    /// Work in the worktree at `path` from now on. If it's gone or unusable, stay where we are.
+    fn move_to(&mut self, path: String) -> Result<(), String> {
+        if !Path::new(&path).is_dir() {
+            // Deleted without `git worktree remove`: git still lists it until pruned.
+            return Err(format!(
+                "worktree {path} is missing (`git worktree prune` forgets it)"
+            ));
+        }
+        let repo = std::mem::replace(&mut self.repo, Repo::new(&path));
+        let cwd = self.cwd.replace(path);
+        if let Err(e) = self.reload() {
+            self.repo = repo;
+            self.cwd = cwd;
+            // Best effort: the list was loaded from here before.
+            let _ = self.reload();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Create a worktree at the configured path for the branch `start`, or for a new branch `new`
+    /// tracking the remote branch `start`, and move to it.
+    fn add_worktree(&mut self, start: &str, new: Option<&str>) -> (Result<(), String>, String) {
+        let branch = new.unwrap_or(start);
+        let path = match self.repo.main_worktree() {
+            Ok(main) => self.cfg.worktree.path_for(&main, branch),
+            Err(e) => return (Err(e), String::new()),
+        };
+        let path = path.to_string_lossy().into_owned();
+        let result = self
+            .repo
+            .add_worktree(&path, start, new, new.is_some())
+            .and_then(|_| self.move_to(path.clone()));
+        let done = match new {
+            Some(_) => format!("created worktree {path} ({branch} tracking {start})"),
+            None => format!("created worktree {path} ({branch})"),
+        };
+        (result, done)
     }
 
     fn start_delete(&mut self, force: bool) {
@@ -925,6 +1086,241 @@ mod tests {
         press(&mut app, &["D", "y"]);
         assert_eq!(names(&app), ["main"], "{:?}", app.status);
         assert!(!pb.exists());
+    }
+
+    #[test]
+    fn checkout_moves_to_other_worktree() {
+        let (d, mut app) = setup(&["a"]);
+        let wt = tempfile::tempdir().unwrap();
+        let pa = wt.path().join("a");
+        git(
+            d.path(),
+            &["worktree", "add", "-q", pa.to_str().unwrap(), "a"],
+        );
+        press(&mut app, &["R", "g"]);
+        let path = app.branches[app.cursor].worktree.clone().unwrap();
+        press(&mut app, &["enter"]);
+        assert_eq!(app.branches[app.cursor].name, "a");
+        assert!(app.branches[app.cursor].current, "{:?}", app.status);
+        // The worktree we came from now shows main as checked out elsewhere.
+        let main = app.branches.iter().find(|b| b.name == "main").unwrap();
+        assert!(main.worktree.is_some());
+        assert_eq!(app.cwd.as_deref(), Some(path.as_str()));
+        assert_eq!(
+            app.exit_message,
+            Some(format!("moved to worktree {path} (a)"))
+        );
+        // Neither worktree's checkout changed.
+        assert_eq!(rev(d.path(), &["branch", "--show-current"]), "main");
+        assert_eq!(rev(&pa, &["branch", "--show-current"]), "a");
+    }
+
+    #[test]
+    fn checkout_refuses_missing_worktree() {
+        let (d, mut app) = setup(&["a"]);
+        let wt = tempfile::tempdir().unwrap();
+        let pa = wt.path().join("a");
+        git(
+            d.path(),
+            &["worktree", "add", "-q", pa.to_str().unwrap(), "a"],
+        );
+        // Deleted without `git worktree remove`, so git still lists it.
+        std::fs::remove_dir_all(&pa).unwrap();
+        press(&mut app, &["R"]);
+        cursor_to(&mut app, "a");
+        assert!(app.branches[app.cursor].worktree.is_some());
+        press(&mut app, &["enter"]);
+        assert!(is_error(&app));
+        assert!(app.status.as_ref().unwrap().text.contains("missing"));
+        assert_eq!((app.cwd.as_ref(), app.quit), (None, false));
+        // Still working in the original worktree.
+        press(&mut app, &["R"]);
+        assert!(!is_error(&app), "{:?}", app.status);
+        assert!(app.branches.iter().any(|b| b.current && b.name == "main"));
+    }
+
+    #[test]
+    fn bare_repo_head_is_not_a_worktree() {
+        let (src, _) = setup(&["feat"]);
+        let root = tempfile::tempdir().unwrap();
+        let (bare, wt) = (root.path().join("repo.git"), root.path().join("feat"));
+        git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                src.path().to_str().unwrap(),
+                "repo.git",
+            ],
+        );
+        git(
+            &bare,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "feat"],
+        );
+        let mut app = App::new(Repo::new(&wt), Config::default()).unwrap();
+        app.cfg.quit_on_checkout = false;
+        cursor_to(&mut app, "main");
+        assert_eq!(app.branches[app.cursor].worktree, None);
+        // Checked out here, like `git checkout main` would, rather than moving into the bare repo.
+        press(&mut app, &["enter"]);
+        assert!(!is_error(&app), "{:?}", app.status);
+        assert_eq!(app.cwd, None);
+        assert_eq!(head(&wt), "main");
+    }
+
+    /// Create worktrees under a new temp dir, staying open after checkouts.
+    fn worktrees_in_tempdir(app: &mut App) -> TempDir {
+        let wt = tempfile::tempdir().unwrap();
+        app.cfg.worktree.path = format!("{}/{{branch}}", wt.path().display());
+        app.cfg.quit_on_checkout = false;
+        wt
+    }
+
+    /// Assert gim moved to a new worktree at `<wt>/<dir>` with `branch` checked out.
+    fn assert_in_new_worktree(app: &App, wt: &TempDir, dir: &str, branch: &str) {
+        assert!(!is_error(app), "{:?}", app.status);
+        let cwd = PathBuf::from(app.cwd.as_ref().unwrap());
+        assert!(cwd.ends_with(dir), "{cwd:?}");
+        assert_eq!(
+            cwd.canonicalize().unwrap(),
+            wt.path().join(dir).canonicalize().unwrap()
+        );
+        assert_eq!(head(&cwd), branch);
+        let cur = &app.branches[app.cursor];
+        assert!(cur.current && cur.name == branch, "{cur:?}");
+    }
+
+    #[test]
+    fn worktree_creates_and_moves() {
+        let (d, mut app) = setup(&["feat/a"]);
+        let wt = worktrees_in_tempdir(&mut app);
+        // Checking out never creates one.
+        cursor_to(&mut app, "feat/a");
+        press(&mut app, &["enter"]);
+        assert_eq!(app.cwd, None);
+        assert_eq!(head(d.path()), "feat/a");
+        git(d.path(), &["checkout", "-q", "main"]);
+        press(&mut app, &["R"]);
+        cursor_to(&mut app, "feat/a");
+        press(&mut app, &["w"]);
+        assert_in_new_worktree(&app, &wt, "feat/a", "feat/a");
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .starts_with("created worktree ")
+        );
+        assert_eq!(head(d.path()), "main");
+        // Not for a branch that already has one.
+        cursor_to(&mut app, "main");
+        press(&mut app, &["w"]);
+        assert!(is_error(&app));
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("checkout moves there")
+        );
+        // Checking out main moves back to the main worktree.
+        press(&mut app, &["enter"]);
+        let cwd = PathBuf::from(app.cwd.as_ref().unwrap());
+        assert_eq!(
+            cwd.canonicalize().unwrap(),
+            d.path().canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn worktree_moves_current_branch() {
+        let (d, mut app) = setup(&["a"]);
+        let wt = worktrees_in_tempdir(&mut app);
+        git(d.path(), &["checkout", "-q", "a"]);
+        // Uncommitted changes would stay behind.
+        std::fs::write(d.path().join("f"), "x").unwrap();
+        git(d.path(), &["add", "f"]);
+        press(&mut app, &["R"]);
+        cursor_to(&mut app, "a");
+        press(&mut app, &["w"]);
+        assert!(is_error(&app));
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("commit or stash")
+        );
+        assert_eq!((head(d.path()), app.cwd.as_ref()), ("a".into(), None));
+        git(d.path(), &["commit", "-q", "-m", "f"]);
+        press(&mut app, &["w"]);
+        assert_in_new_worktree(&app, &wt, "a", "a");
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .ends_with("is now on main")
+        );
+        assert_eq!(head(d.path()), "main");
+        // Not for the default branch itself.
+        git(d.path(), &["checkout", "-q", "main"]);
+        app.move_to(d.path().to_string_lossy().into_owned())
+            .unwrap();
+        cursor_to(&mut app, "main");
+        press(&mut app, &["w"]);
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("it's the default branch")
+        );
+        assert_eq!(head(d.path()), "main");
+        // A failed move puts the branch back: the worktree path is taken.
+        let (d, mut app) = setup(&["b"]);
+        let wt = worktrees_in_tempdir(&mut app);
+        std::fs::create_dir_all(wt.path().join("b/taken")).unwrap();
+        git(d.path(), &["checkout", "-q", "b"]);
+        press(&mut app, &["R"]);
+        cursor_to(&mut app, "b");
+        press(&mut app, &["w"]);
+        assert!(is_error(&app), "{:?}", app.status);
+        assert_eq!((head(d.path()), app.cwd.as_ref()), ("b".into(), None));
+    }
+
+    #[test]
+    fn worktree_moves_current_branch_to_remote_default() {
+        // The default branch comes from origin/HEAD and is created locally if needed.
+        let (_u, d, mut app) = setup_clone(&["feat"]);
+        let wt = worktrees_in_tempdir(&mut app);
+        git(d.path(), &["checkout", "-q", "feat"]);
+        git(d.path(), &["branch", "-q", "-D", "main"]);
+        press(&mut app, &["R"]);
+        cursor_to(&mut app, "feat");
+        press(&mut app, &["w"]);
+        assert_in_new_worktree(&app, &wt, "feat", "feat");
+        assert_eq!(head(d.path()), "main");
+        assert_eq!(
+            rev(d.path(), &["rev-parse", "--abbrev-ref", "main@{upstream}"]),
+            "origin/main"
+        );
+    }
+
+    #[test]
+    fn worktree_on_remote_branch_tracks_it() {
+        let (_u, d, mut app) = setup_clone(&["feat"]);
+        let wt = worktrees_in_tempdir(&mut app);
+        cursor_to(&mut app, "origin/feat");
+        press(&mut app, &["w"]);
+        assert_in_new_worktree(&app, &wt, "feat", "feat");
+        let cwd = PathBuf::from(app.cwd.as_ref().unwrap());
+        assert_eq!(
+            rev(&cwd, &["rev-parse", "--abbrev-ref", "feat@{upstream}"]),
+            "origin/feat"
+        );
+        assert_eq!(head(d.path()), "main");
     }
 
     #[test]

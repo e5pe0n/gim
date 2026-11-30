@@ -17,6 +17,8 @@ Run `gim` inside a git repository.
 
 - `gim --version` (`-V`) prints the version.
 - `gim self-update` replaces the binary with the latest release.
+- `gim --cwd-file <path>` writes the worktree gim moved to into `<path>` on exit (see
+  [Worktrees](#worktrees)).
 
 ## Keys (defaults)
 
@@ -30,8 +32,9 @@ Run `gim` inside a git repository.
 | `d`            | delete branch(es) (`git branch -d`)      |
 | `D`            | force delete branch(es) (`git branch -D`) |
 | `r`            | rename branch on the cursor              |
-| `enter`        | checkout branch on the cursor (and quit, see `quit_on_checkout`); on a remote branch, check out a local branch tracking it |
+| `enter`        | checkout branch on the cursor (and quit, see `quit_on_checkout`); on a remote branch, check out a local branch tracking it; on a branch in another worktree, move to that worktree |
 | `b`            | create a branch from the cursor branch and check it out (`git checkout -b`) |
+| `w`            | create a worktree for the cursor branch and move to it (`git worktree add`) |
 | `y`            | yank the branch on the cursor            |
 | `p`            | merge the yanked branch into the cursor branch |
 | `P`            | rebase the yanked branch onto the cursor branch |
@@ -42,9 +45,40 @@ Run `gim` inside a git repository.
 
 `d` / `D` act on the visual selection when one is active, otherwise on the cursor branch.
 
-Branches checked out in another worktree are marked with `+` (in cyan). Deleting one removes that
-worktree first (`git worktree remove`), which git refuses while it has changes or untracked files;
-`D` removes it anyway (`--force`), discarding them.
+Branches checked out in another worktree are marked with `+` (in cyan). Checking one out moves gim
+to that worktree (see [Worktrees](#worktrees)). Deleting one removes that worktree first
+(`git worktree remove`), which git refuses while it has changes or untracked files; `D` removes it
+anyway (`--force`), discarding them.
+
+### Worktrees
+
+A branch checked out in another worktree can't be checked out here too, so `enter` on one moves gim
+to that worktree instead: the list is reloaded there and every action runs there.
+
+`w` creates a worktree for the branch on the cursor at the configured `[worktree] path`
+(`git worktree add`) and moves gim there (quitting, like a checkout, with `quit_on_checkout`). On a
+remote branch it's for the local branch of that name, created to track it if needed. It's refused for
+a branch that already has a worktree (`enter` moves there).
+
+A branch can be checked out in only one worktree, so `w` on the branch checked out here moves it:
+this worktree switches to the default branch (what `origin/HEAD` points to, else `main` or `master`;
+created to track the remote one if there's no local branch) and the branch is checked out in the new
+worktree. It refuses on the default branch itself, while there are uncommitted changes (they'd stay
+behind) or a merge / rebase is in progress, and when the default branch is in another worktree.
+
+gim can't change your shell's directory itself; to `cd` into the worktree when gim quits, use a
+shell function like:
+
+```sh
+gim() {
+  local tmp dir
+  tmp="$(mktemp)"
+  command gim --cwd-file "$tmp" "$@"
+  dir="$(cat -- "$tmp")"
+  rm -f -- "$tmp"
+  [ -n "$dir" ] && [ "$dir" != "$PWD" ] && cd -- "$dir"
+}
+```
 
 ### Remote branches
 
@@ -107,6 +141,16 @@ quit_on_checkout = true
 # List remote-tracking branches after the local ones.
 remotes = true
 
+[worktree]
+# Where `w` creates a branch's worktree. Placeholders:
+#   {data_home}  `$XDG_DATA_HOME`, or `~/.local/share` when unset
+#   {repo_path}  the main worktree's path relative to your home directory (e.g. `src/gim`), or its
+#                absolute path without the leading `/` when outside it
+#   {repo}       the main worktree's directory name
+#   {branch}     the branch name
+# A relative path is relative to the main worktree; `~/` is your home directory.
+path = "{data_home}/gim/worktrees/{repo_path}/{branch}"
+
 [keys]
 up           = ["k", "up"]
 down         = ["j", "down"]
@@ -119,6 +163,7 @@ cancel       = "esc"
 rename       = "r"
 checkout     = "enter"
 checkout_new = "b"
+worktree     = "w"
 yank         = "y"
 merge        = "p"
 rebase       = "P"
