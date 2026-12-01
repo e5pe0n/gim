@@ -265,6 +265,7 @@ fn help(app: &App) -> String {
         (&k.up, "up"),
         (&k.checkout, "checkout"),
         (&k.checkout_new, "checkout -b"),
+        (&k.worktree, "worktree"),
         (&k.rename, "rename"),
         (&k.delete, "delete"),
         (&k.force_delete, "force delete"),

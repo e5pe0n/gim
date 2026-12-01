@@ -93,6 +93,7 @@ impl Repo {
             Vec::new()
         };
         let out = self.run(&args)?;
+        let bare = self.bare_worktrees()?;
         Ok(out
             .lines()
             .filter_map(|line| {
@@ -123,8 +124,10 @@ impl Repo {
                     hash: next(),
                     subject: next(),
                     remote,
-                    // `current` means checked out in this worktree.
-                    worktree: (!current && !worktree.is_empty()).then_some(worktree),
+                    // `current` means checked out in this worktree. A bare repository's HEAD
+                    // doesn't keep its branch from being checked out elsewhere.
+                    worktree: (!current && !worktree.is_empty() && !bare.contains(&worktree))
+                        .then_some(worktree),
                 })
             })
             .collect())
@@ -145,6 +148,47 @@ impl Repo {
         }
         args.extend(["--", path]);
         self.run(&args).map(|_| ())
+    }
+
+    /// `git worktree add [-b <new> [--track]] <path> <start>`: a worktree at `path` for the
+    /// branch `start`, or for a new branch `new` started from `start`.
+    pub fn add_worktree(
+        &self,
+        path: &str,
+        start: &str,
+        new: Option<&str>,
+        track: bool,
+    ) -> Result<(), String> {
+        let mut args = vec!["worktree", "add", "-q"];
+        if let Some(new) = new {
+            args.extend(["-b", new]);
+            if track {
+                args.push("--track");
+            }
+        }
+        args.extend(["--", path, start]);
+        self.run(&args).map(|_| ())
+    }
+
+    /// Paths of bare worktrees (a bare main repository), from `git worktree list --porcelain`.
+    fn bare_worktrees(&self) -> Result<Vec<String>, String> {
+        let out = self.run(&["worktree", "list", "--porcelain"])?;
+        Ok(out
+            .split("\n\n")
+            .filter(|entry| entry.lines().any(|l| l == "bare"))
+            .filter_map(|entry| entry.lines().next()?.strip_prefix("worktree "))
+            .map(String::from)
+            .collect())
+    }
+
+    /// Absolute path of the main worktree (the one holding the git dir).
+    pub fn main_worktree(&self) -> Result<PathBuf, String> {
+        let out = self.run(&["worktree", "list", "--porcelain"])?;
+        out.lines()
+            .next()
+            .and_then(|l| l.strip_prefix("worktree "))
+            .map(PathBuf::from)
+            .ok_or_else(|| "no worktree found".to_string())
     }
 
     pub fn rename_branch(&self, old: &str, new: &str) -> Result<(), String> {
@@ -173,6 +217,31 @@ impl Repo {
 
     pub fn checkout(&self, name: &str) -> Result<(), String> {
         self.run(&["checkout", name, "--"]).map(|_| ())
+    }
+
+    /// The default branch: the one a remote's `HEAD` points to (`origin` first), with that
+    /// remote, else a local `main` or `master`.
+    pub fn default_branch(&self) -> Result<Option<(String, Option<String>)>, String> {
+        let mut remotes: Vec<String> = self.run(&["remote"])?.lines().map(String::from).collect();
+        remotes.sort_by_key(|r| r != "origin");
+        for remote in remotes {
+            // Fails when the remote has no HEAD (e.g. never fetched with one).
+            let head = format!("refs/remotes/{remote}/HEAD");
+            let Ok(out) = self.run(&["rev-parse", "--abbrev-ref", &head]) else {
+                continue;
+            };
+            if let Some(name) = out.trim().strip_prefix(&format!("{remote}/")) {
+                return Ok(Some((name.to_string(), Some(remote))));
+            }
+        }
+        for name in ["main", "master"] {
+            let (exists, _) =
+                self.test(&["show-ref", "--verify", "-q", &format!("refs/heads/{name}")])?;
+            if exists {
+                return Ok(Some((name.to_string(), None)));
+            }
+        }
+        Ok(None)
     }
 
     /// Run git for a yes / no answer: exit 0 is true, 1 is false, anything else an error.
